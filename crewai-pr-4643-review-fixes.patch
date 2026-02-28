@@ -1,0 +1,139 @@
+diff --git a/lib/crewai-tools/src/crewai_tools/tools/code_interpreter_tool/code_interpreter_tool.py b/lib/crewai-tools/src/crewai_tools/tools/code_interpreter_tool/code_interpreter_tool.py
+index 5dc1dcc..6e70e67 100644
+--- a/lib/crewai-tools/src/crewai_tools/tools/code_interpreter_tool/code_interpreter_tool.py
++++ b/lib/crewai-tools/src/crewai_tools/tools/code_interpreter_tool/code_interpreter_tool.py
+@@ -5,6 +5,7 @@ safe isolation or directly in a restricted sandbox. It includes mechanisms for b
+ potentially unsafe operations and importing restricted modules.
+ """
+ 
++import ast
+ import importlib.util
+ import os
+ import subprocess
+@@ -92,6 +93,8 @@ class SandboxPython:
+         "__subclasses__",
+         "__mro__",
+         "__qualname__",
++        "__getattribute__",
++        "__getattr__",
+     }
+ 
+     @staticmethod
+@@ -142,16 +145,27 @@ class SandboxPython:
+     def _check_restricted_attrs(code: str) -> None:
+         """Checks if the code contains any restricted attribute access patterns.
+ 
++        Uses AST analysis to detect attribute access regardless of how the
++        attribute name is constructed (e.g. string concatenation bypasses).
++
+         Args:
+             code: The Python code to check.
+ 
+         Raises:
+-            RuntimeError: If the code contains restricted attribute names.
++            RuntimeError: If the code contains restricted attribute access.
+         """
+-        for attr in SandboxPython.RESTRICTED_ATTRS:
+-            if attr in code:
++        try:
++            tree = ast.parse(code)
++        except SyntaxError as e:
++            raise RuntimeError(f"Syntax error in sandbox code: {e}") from e
++
++        for node in ast.walk(tree):
++            if (
++                isinstance(node, ast.Attribute)
++                and node.attr in SandboxPython.RESTRICTED_ATTRS
++            ):
+                 raise RuntimeError(
+-                    f"Access to '{attr}' is not allowed in the sandbox."
++                    f"Access to '{node.attr}' is not allowed in the sandbox."
+                 )
+ 
+     @staticmethod
+@@ -409,10 +423,13 @@ class CodeInterpreterTool(BaseTool):
+         Printer.print("WARNING: Running code in unsafe mode", color="bold_magenta")
+         # Install libraries on the host machine
+         for library in libraries_used:
+-            subprocess.run(
+-                ["pip", "install", library],  # noqa: S607
+-                check=True,
+-            )
++            try:
++                subprocess.run(
++                    ["pip", "install", library],  # noqa: S607
++                    check=True,
++                )
++            except subprocess.CalledProcessError as e:
++                return f"Failed to install library '{library}': {e}"
+ 
+         # Execute the code
+         try:
+diff --git a/lib/crewai-tools/tests/tools/test_code_interpreter_tool.py b/lib/crewai-tools/tests/tools/test_code_interpreter_tool.py
+index c9053e8..9491c17 100644
+--- a/lib/crewai-tools/tests/tools/test_code_interpreter_tool.py
++++ b/lib/crewai-tools/tests/tools/test_code_interpreter_tool.py
+@@ -1,4 +1,4 @@
+-from unittest.mock import patch, call
++from unittest.mock import patch
+ 
+ from crewai_tools.tools.code_interpreter_tool.code_interpreter_tool import (
+     CodeInterpreterTool,
+@@ -229,6 +229,22 @@ class TestCommandInjectionFix:
+                     check=True,
+                 )
+ 
++    def test_unsafe_mode_handles_install_failure(self, printer_mock):
++        """Verify CalledProcessError from pip install is caught and returned."""
++        import subprocess
++
++        tool = CodeInterpreterTool(unsafe_mode=True)
++        code = "result = 1 + 1"
++
++        with patch(
++            "crewai_tools.tools.code_interpreter_tool.code_interpreter_tool.subprocess.run"
++        ) as subprocess_mock:
++            subprocess_mock.side_effect = subprocess.CalledProcessError(1, "pip")
++            result = tool.run_code_unsafe(code, ["nonexistent-lib"])
++
++        assert "Failed to install library" in result
++        assert "nonexistent-lib" in result
++
+ 
+ class TestSandboxEscapeFix:
+     """Tests that sandbox escape via __subclasses__ introspection is blocked."""
+@@ -295,6 +311,20 @@ result = sum(x) * 2
+         result = tool.run(code=code, libraries_used=[])
+         assert result == 12
+ 
++    def test_getattribute_bypass_blocked(self, printer_mock, docker_unavailable_mock):
++        """The __getattribute__ string concatenation bypass must be blocked."""
++        tool = CodeInterpreterTool()
++        code = '().__getattribute__("__cl"+"ass__").__getattribute__("__ba"+"ses__")[0].__getattribute__("__subcl"+"asses__")()'
++        result = tool.run(code=code, libraries_used=[])
++        assert "not allowed in the sandbox" in result
++
++    def test_getattr_magic_blocked(self, printer_mock, docker_unavailable_mock):
++        """__getattr__ access must be blocked to prevent dynamic attribute bypass."""
++        tool = CodeInterpreterTool()
++        code = "result = obj.__getattr__('secret')"
++        result = tool.run(code=code, libraries_used=[])
++        assert "not allowed in the sandbox" in result
++
+     def test_restricted_attrs_check_method(self):
+         """Test _check_restricted_attrs directly."""
+         # Safe code should pass
+@@ -304,3 +334,13 @@ result = sum(x) * 2
+         for attr in SandboxPython.RESTRICTED_ATTRS:
+             with pytest.raises(RuntimeError, match="not allowed in the sandbox"):
+                 SandboxPython._check_restricted_attrs(f"x = obj.{attr}")
++
++    def test_restricted_attrs_check_uses_ast(self):
++        """Verify AST-based check catches attribute access but not string literals."""
++        # A string containing a restricted attr name should NOT trigger the check
++        # because it's not an attribute access in the AST
++        SandboxPython._check_restricted_attrs('x = "__class__ is just a string"')
++
++        # Actual attribute access should be caught
++        with pytest.raises(RuntimeError, match="not allowed in the sandbox"):
++            SandboxPython._check_restricted_attrs("x = obj.__class__")
